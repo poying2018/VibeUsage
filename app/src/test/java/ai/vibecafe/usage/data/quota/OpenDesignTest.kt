@@ -31,6 +31,12 @@ class OpenDesignTest {
             "ws_789",
             OpenDesign.findWorkspaceId(obj("""{"context":{"workspaceId":"ws_789"}}"""))
         )
+        assertEquals(
+            "ws_list",
+            OpenDesign.findWorkspaceId(obj("""{"items":[{"workspaceId":"ws_list"}]}""")))
+        assertEquals(
+            "ws_active",
+            OpenDesign.findWorkspaceId(obj("""{"activeWorkspaceId":"ws_active"}""")))
         assertNull(OpenDesign.findWorkspaceId(obj("""{"userId":"u_1"}""")))
     }
 
@@ -90,6 +96,56 @@ class OpenDesignTest {
     }
 
     @Test
+    fun `snapshot schema version is optional and plan tier can name the subscription`() {
+        // 当前服务端已把 schemaVersion 改成可选；缺字段不能让整份额度失效。
+        val snapshot = OpenDesign.parseSnapshot(
+            obj(
+                """
+                {
+                  "workspaceId": "ws_1",
+                  "plan": {"tier": "go_plus", "status": "active"},
+                  "wallet": {"balanceUsd": "12.00"},
+                  "designPlanWindows": [
+                    {"kind":"5h","remainingCredits":"5","limitCredits":"55"}
+                  ]
+                }
+                """.trimIndent()
+            )
+        )!!
+        assertEquals("go_plus", snapshot.planId)
+        assertEquals("active", snapshot.billingState)
+        assertEquals(listOf("5h"), snapshot.windows.map { it.kind })
+    }
+
+    @Test
+    fun `billing summary fallback accepts wallet and one explicit window`() {
+        val viaWallet = OpenDesign.parseSummary(
+            obj("""{"workspaceId":"ws_1","plan":"go_plus","wallet":{"balanceUsd":"3.50"}}""")
+        )!!
+        assertEquals("go_plus", viaWallet.planId)
+        assertEquals(3.5, viaWallet.balanceUsd!!, 0.0001)
+        assertNull(viaWallet.summary)
+
+        val viaWindow = OpenDesign.parseSummary(
+            obj(
+                """
+                {"workspaceId":"ws_2","usage":{"kind":"5h","remainingCredits":"7",
+                 "limitCredits":"10","resetsAt":"2026-12-05T12:00:00Z"}}
+                """.trimIndent()
+            )
+        )!!
+        assertEquals("ws_2", viaWindow.workspaceId)
+        assertEquals("5 小时窗口", viaWindow.summary!!.label)
+        assertEquals(7.0, viaWindow.summary!!.remaining, 0.0001)
+
+        // 没有可用额度字段的摘要不能硬凑成 0% / 100%
+        assertNull(OpenDesign.parseSummary(obj("""{"userId":"u_1","status":"active"}""")))
+        val groups = OpenDesign.buildGroups(viaWindow)
+        assertEquals("账号额度窗口", groups.keys.single())
+        assertEquals(70, groups.values.single().single().percentRemaining)
+    }
+
+    @Test
     fun `groups use remaining percent and official monthly caps`() {
         val snapshot = OpenDesign.Snapshot(
             workspaceId = "ws_1",
@@ -137,6 +193,21 @@ class OpenDesignTest {
         assertEquals("Free", OpenDesign.accountOf(
             OpenDesign.Snapshot("ws_1", "m_1", "free", "free", 0.0, emptyList())
         ))
+    }
+
+    @Test
+    fun `wallet only account still shows a balance group`() {
+        val groups = OpenDesign.buildGroups(
+            OpenDesign.Snapshot(
+                workspaceId = "ws_1", workspaceMemberId = "m_1",
+                planId = null, billingState = null, balanceUsd = 5.0,
+                windows = emptyList()
+            )
+        )
+        assertEquals(listOf("账户余额"), groups.keys.toList())
+        val bar = groups["账户余额"]!!.single()
+        assertEquals(100, bar.percentRemaining)
+        assertTrue(bar.counts!!.contains("\$5.00"))
     }
 
     @Test

@@ -47,7 +47,7 @@ object OpenDesign {
     private const val UA = "VibeUsage/2.26"
 
     /** 工作空间身份探测路径，按命中率排序；任何一条拿到 workspaceId 就用。 */
-    private val IDENTITY_PATHS = listOf("workspaces/current", "me", "billing/summary")
+    private val IDENTITY_PATHS = listOf("workspaces/current", "workspaces", "me")
 
     /** 模型列表探测路径；前两条带 Key，最后一条是公开目录兜底。 */
     private val MODEL_PATHS = listOf("models", "quick-setup/models?agent=opencode", "public/model-prices")
@@ -66,7 +66,17 @@ object OpenDesign {
         val billingState: String?,
         val balanceUsd: Double?,
         val windows: List<Window>,
-        val allowedModels: Set<String> = emptySet()
+        val allowedModels: Set<String> = emptySet(),
+        /** 账号级 billing/summary 的兜底额度（snapshot 不可用或没有窗口时使用）。 */
+        val summary: UsageWindow? = null
+    )
+
+    /** 账号级摘要里能直接用的额度窗口。 */
+    internal data class UsageWindow(
+        val label: String,
+        val remaining: Double,
+        val limit: Double,
+        val resetsAt: String?
     )
 
     fun fetchUsage(apiKey: String): Usage {
@@ -78,35 +88,24 @@ object OpenDesign {
         val workspaceId = resolveWorkspaceId(key)
             ?: throw QuotaException(
                 0,
-                "无法从 API Key 识别工作空间：请确认是 go.open-design.ai 控制台创建的 Key（需有额度读取权限）"
+                "无法从 API Key 识别工作空间：请确认 Key 有效且来自 go.open-design.ai 控制台（需额度读取权限）"
             )
 
-        val snapshotText = try {
-            QuotaHttp.get(
-                "$API/workspaces/${encode(workspaceId)}/billing/snapshot",
-                bearer = key,
-                proxyFirst = false,
-                ua = UA,
-                extraHeaders = mapOf("x-vela-workspace-id" to workspaceId)
-            )
-        } catch (e: QuotaException) {
-            if (e.code == 401) {
-                throw QuotaException(401, "OpenDesign API Key 无效，或没有该工作空间的额度读取权限")
-            }
-            throw e
-        }
-        val obj = gson.fromJson(snapshotText, JsonObject::class.java)
-            ?: throw QuotaException(0, "OpenDesign 额度响应为空")
-        val snapshot = parseSnapshot(obj)
+        val snapshot = fetchSnapshot(key, workspaceId)
+            ?: fetchSummaryFallback(key, workspaceId)
+            ?: fetchIdentityFallback(key, workspaceId)
             ?: throw QuotaException(0, "OpenDesign 额度响应格式无法识别（工作空间 $workspaceId）")
 
         val groups = buildGroups(snapshot)
+        // 钱包余额也是有效额度：免费套餐的免费额度 / 充值余额都能查，
+        // 不能把它们当成「未订阅」报错。
+        val hasBalance = snapshot.balanceUsd?.let { it > 0 } == true
         val isFree = snapshot.planId?.equals("free", ignoreCase = true) == true ||
             snapshot.billingState?.equals("free", ignoreCase = true) == true
-        if (groups.isEmpty() && !isFree) {
+        if (groups.isEmpty() && !isFree && !hasBalance) {
             throw QuotaException(
                 0,
-                "OpenDesign 未返回额度窗口：请确认已订阅 Go / Plus / Pro / Max，且 Key 属于该工作空间"
+                "OpenDesign 未返回额度窗口：请确认已订阅 Go / Plus / Pro / Max，且 Key 有额度读取权限"
             )
         }
         return Usage(
@@ -117,17 +116,173 @@ object OpenDesign {
         )
     }
 
+    /**
+     * 读取 workspace snapshot；401 原样抛出（那是 Key 无效，不是「格式不认识」）。
+     * 其它失败（无权限 / 无订阅 / 路由不存在）返回 null，交给账号级摘要兜底。
+     */
+    private fun fetchSnapshot(apiKey: String, workspaceId: String): Snapshot? {
+        val text = try {
+            QuotaHttp.get(
+                "$API/workspaces/${encode(workspaceId)}/billing/snapshot",
+                bearer = apiKey,
+                proxyFirst = false,
+                ua = UA,
+                extraHeaders = mapOf("x-vela-workspace-id" to workspaceId)
+            )
+        } catch (e: QuotaException) {
+            if (e.code == 401) {
+                throw QuotaException(401, "OpenDesign API Key 无效，或没有该工作空间的额度读取权限")
+            }
+            return null
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        val obj = runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: return null
+        return parseSnapshot(obj)
+    }
+
+    /**
+     * 账号级摘要兜底：`billing/summary` 可能给套餐档位/钱包，也可能给一个额度窗口。
+     * 只接住有明确「剩余 / 上限」的字段；没有就返回 null，不拿账号 id 或订阅状态硬凑额度。
+     */
+    private fun fetchSummaryFallback(apiKey: String, workspaceId: String): Snapshot? {
+        val text = try {
+            QuotaHttp.get(
+                "$API/billing/summary",
+                bearer = apiKey,
+                proxyFirst = false,
+                ua = UA,
+                extraHeaders = mapOf("x-vela-workspace-id" to workspaceId)
+            )
+        } catch (e: QuotaException) {
+            if (e.code == 401) {
+                throw QuotaException(401, "OpenDesign API Key 无效，或没有该工作空间的额度读取权限")
+            }
+            return null
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        val obj = runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: return null
+        return parseSummary(obj)
+    }
+
+    /**
+     * snapshot 解析失败时的身份兜底：/me 会带 plan 与 balanceUsd（第三方 odquota 实测）。
+     * 只在连 wallet 都读不到时调用，避免为了一份身份把正常的钱包账户打回空快照。
+     */
+    private fun fetchIdentityFallback(apiKey: String, workspaceId: String): Snapshot? {
+        val text = try {
+            QuotaHttp.get("$API/me", bearer = apiKey, proxyFirst = false, ua = UA)
+        } catch (e: QuotaException) {
+            if (e.code == 401) throw QuotaException(401, "OpenDesign API Key 无效或已过期")
+            return null
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        val obj = runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: return null
+        val plan = jstr(obj, "plan")?.takeIf { it.isNotBlank() }
+        val balance = jnum(obj, "balanceUsd")
+        if (plan == null && balance == null) return null
+        return Snapshot(
+            workspaceId = workspaceId,
+            workspaceMemberId = null,
+            planId = plan,
+            billingState = jstr(obj, "status")?.takeIf { it.isNotBlank() },
+            balanceUsd = balance,
+            windows = emptyList()
+        )
+    }
+
+    /**
+     * billing/summary → 可展示快照。字段名在不同环境可能是
+     * `remaining/limit`、`remainingCredits/limitCredits`、`balance/limit`；
+     * 只接受 limit > 0 且 remaining 在 [0, limit] 内，避免把无限额度或负值画成百分比。
+     */
+    internal fun parseSummary(obj: JsonObject): Snapshot? {
+        val billing = obj.optObject("billing") ?: obj
+        val planId = jstr(billing, "planId")
+            ?: jstr(billing, "plan")
+            ?: jstr(obj, "planId")
+            ?: jstr(obj, "plan")
+        val billingState = jstr(billing, "billingState")
+            ?: jstr(billing, "state")
+            ?: jstr(obj, "billingState")
+        val balance = jnum(billing, "balanceUsd")
+            ?: jnum(obj.optObject("wallet"), "balanceUsd")
+            ?: jnum(obj, "balanceUsd")
+
+        val window = findUsageWindow(obj)
+        if (window == null && balance == null && planId == null && billingState == null) return null
+        return Snapshot(
+            workspaceId = jstr(obj, "workspaceId")?.takeIf { it.isNotBlank() },
+            workspaceMemberId = jstr(obj, "workspaceMemberId")?.takeIf { it.isNotBlank() },
+            planId = planId?.takeIf { it.isNotBlank() },
+            billingState = billingState?.takeIf { it.isNotBlank() },
+            balanceUsd = balance,
+            windows = emptyList(),
+            summary = window,
+            allowedModels = allowedModelsOf(obj)
+        )
+    }
+
+    /** 在摘要的常见包裹层里找一条「剩余 / 上限」窗口；同名多层级只取第一个合法值。 */
+    private fun findUsageWindow(obj: JsonObject): UsageWindow? {
+        val candidates = listOf(
+            obj,
+            obj.optObject("billing"),
+            obj.optObject("quota"),
+            obj.optObject("usage"),
+            obj.optObject("wallet"),
+            obj.optObject("data"),
+            obj.optObject("billing")?.optObject("quota")
+        )
+        for (c in candidates) {
+            if (c == null) continue
+            val remaining = jnum(c, "remainingCredits")
+                ?: jnum(c, "remaining")
+                ?: jnum(c, "balance")
+                ?: jnum(c, "available")
+            val limit = jnum(c, "limitCredits")
+                ?: jnum(c, "limit")
+                ?: jnum(c, "total")
+                ?: jnum(c, "monthlyLimit")
+            if (remaining == null || limit == null || limit <= 0 || remaining < 0 || remaining > limit) continue
+            val label = jstr(c, "window") ?: jstr(c, "kind") ?: jstr(c, "period") ?: "账号额度"
+            return UsageWindow(
+                label = when (label.trim().lowercase()) {
+                    "5h", "5h_rolling", "5-hour" -> "5 小时窗口"
+                    "7d", "7d_rolling", "weekly", "week" -> "7 天窗口"
+                    else -> "账号额度"
+                },
+                remaining = remaining,
+                limit = limit,
+                resetsAt = jstr(c, "resetsAt")
+                    ?: jstr(c, "resetAt")
+                    ?: jstr(c, "nextResetAt")
+            )
+        }
+        return null
+    }
+
     /** 用同一把 Key 依次试身份端点，拿到 workspaceId 即止；全部失败返回 null。 */
     internal fun resolveWorkspaceId(apiKey: String): String? {
+        var authError: QuotaException? = null
         for (path in IDENTITY_PATHS) {
-            val obj = runCatching {
+            val obj = try {
                 gson.fromJson(
                     QuotaHttp.get("$API/$path", bearer = apiKey, proxyFirst = false, ua = UA),
                     JsonObject::class.java
                 )
-            }.getOrNull() ?: continue
+            } catch (e: QuotaException) {
+                if (e.code == 401) authError = e
+                continue
+            } catch (_: Exception) {
+                continue
+            } ?: continue
             findWorkspaceId(obj)?.let { return it }
         }
+        // 所有身份端点都 401 时，直接说 Key 无效；不要让用户去猜「工作空间识别失败」。
+        authError?.let { throw QuotaException(401, "OpenDesign API Key 无效或已过期") }
         return null
     }
 
@@ -143,15 +298,25 @@ object OpenDesign {
             jstr(obj.optObject("workspace"), "id"),
             jstr(obj.optObject("data"), "workspaceId"),
             jstr(obj.optObject("currentWorkspace"), "workspaceId"),
-            jstr(obj.optObject("context"), "workspaceId")
+            jstr(obj.optObject("context"), "workspaceId"),
+            // GET /workspaces 返回 {items:[{workspaceId,...}]}，没有 current 时取默认项。
+            obj.optArray("items")
+                ?.mapNotNull { (it as? JsonObject)?.let { w -> jstr(w, "workspaceId") } }
+                ?.firstOrNull { it.isNotBlank() },
+            // /me 可能只给一个 currentWorkspaceId 或 activeWorkspaceId。
+            jstr(obj, "currentWorkspaceId"),
+            jstr(obj, "activeWorkspaceId")
         )
         return candidates.firstOrNull { it.isNotBlank() }?.trim()
     }
 
     /** snapshot JSON → 强类型；schema/窗口字段不合法就返回 null（宁可不画，也不画错的）。 */
     internal fun parseSnapshot(obj: JsonObject): Snapshot? {
-        if (jnum(obj, "schemaVersion") != 1.0) return null
-        val billing = obj.optObject("billing") ?: return null
+        // schemaVersion 当前服务端已改为可选（第三方 odquota 也按 Option 解析）。
+        // 不能因为字段缺失就把整份额度判死；窗口/钱包本身就是强类型校验。
+        val schema = jnum(obj, "schemaVersion")
+        if (schema != null && schema != 1.0) return null
+        val billing = obj.optObject("billing")
         val wallet = obj.optObject("wallet")
         val windows = mutableListOf<Window>()
         obj.optArray("designPlanWindows")?.forEach { el ->
@@ -166,22 +331,29 @@ object OpenDesign {
         // 既没有钱包也没有任一合法窗口：这份快照毫无可用信息，直接判无效。
         // 有窗口但钱包缺失是允许的（Go 套餐常见）。
         if (wallet == null && windows.isEmpty()) return null
-        val allowed = obj.optObject("modelRestriction")?.optArray("allowedModels")
+        return Snapshot(
+            workspaceId = jstr(obj, "workspaceId")?.takeIf { it.isNotBlank() },
+            workspaceMemberId = jstr(obj, "workspaceMemberId")?.takeIf { it.isNotBlank() },
+            // 套餐档位在 billing.planId 或 plan.tier 两处都出现过：
+            // 前者是 billing 状态，后者是订阅快照的 tier，不能只认一种。
+            planId = (jstr(billing, "planId") ?: jstr(obj.optObject("plan"), "tier"))
+                ?.takeIf { it.isNotBlank() },
+            billingState = (jstr(billing, "billingState") ?: jstr(obj.optObject("plan"), "status"))
+                ?.takeIf { it.isNotBlank() },
+            balanceUsd = wallet?.let { jnum(it, "balanceUsd") },
+            windows = windows,
+            allowedModels = allowedModelsOf(obj)
+        )
+    }
+
+    /** snapshot 与账号摘要共用同一套 modelRestriction 解析。 */
+    private fun allowedModelsOf(obj: JsonObject): Set<String> =
+        obj.optObject("modelRestriction")?.optArray("allowedModels")
             ?.mapNotNull { el -> (el as? com.google.gson.JsonPrimitive)?.takeIf { it.isString }?.asString }
             ?.map { it.trim() }
             ?.filter { it.isNotBlank() }
             ?.toSet()
             .orEmpty()
-        return Snapshot(
-            workspaceId = jstr(obj, "workspaceId")?.takeIf { it.isNotBlank() },
-            workspaceMemberId = jstr(obj, "workspaceMemberId")?.takeIf { it.isNotBlank() },
-            planId = jstr(billing, "planId")?.takeIf { it.isNotBlank() },
-            billingState = jstr(billing, "billingState")?.takeIf { it.isNotBlank() },
-            balanceUsd = wallet?.let { jnum(it, "balanceUsd") },
-            windows = windows,
-            allowedModels = allowed
-        )
-    }
 
     /** 5h / 7d 窗口 → 展示分组。百分比是「剩余」，与项目里其它 provider 一致。 */
     internal fun buildGroups(snapshot: Snapshot): Map<String, List<Bar>> {
@@ -199,6 +371,23 @@ object OpenDesign {
         }
         if (coding.isNotEmpty()) groups["Coding Plan 窗口"] = coding
 
+        // snapshot 不可用 / 没有窗口时，账号摘要里的一条窗口就是唯一可用额度：
+        // 单独成组，避免被上面 5h/7d 的固定标签误导成「这一定是 Coding Plan」。
+        snapshot.summary?.let { w ->
+            if (coding.isEmpty()) {
+                val remainingPct = ((w.remaining / w.limit) * 100).roundToInt().coerceIn(0, 100)
+                groups["账号额度窗口"] = mutableListOf(
+                    Bar(
+                        label = w.label,
+                        percentRemaining = remainingPct,
+                        usedPercent = 100 - remainingPct,
+                        counts = "剩余 ${compact(w.remaining)} / ${compact(w.limit)} 额度",
+                        reset = w.resetsAt?.let(::formatReset)
+                    )
+                )
+            }
+        }
+
         // 月度总额度：钱包余额 ÷ 套餐常规月额度。planId 认不出来就只留窗口组，
         // 不用 0% 或 100% 冒充一个根本不知道上限的百分比。
         val cap = monthlyCap(snapshot.planId)
@@ -213,6 +402,21 @@ object OpenDesign {
                     percentRemaining = remainingPct,
                     usedPercent = 100 - remainingPct,
                     counts = "余额 $${money(balance)} / 上限 $${money(cap)}",
+                    reset = null
+                )
+            )
+        }
+        // 纯钱包账户（没有任何 Coding Plan 窗口）：
+        // 余额本身就是可用额度，不能因为没有「上限」就不显示。
+        // 余额没有上限，所以不画百分比条，只给一条 100% 的余额信息条。
+        // 有窗口时不要画：余额可能是额外赠额，画成 100% 会掩盖窗口的消耗。
+        if (cap == null && balance != null && balance > 0 && groups.isEmpty()) {
+            groups["账户余额"] = mutableListOf(
+                Bar(
+                    label = "OpenDesign 钱包余额",
+                    percentRemaining = 100,
+                    usedPercent = 0,
+                    counts = "余额 $${money(balance)}",
                     reset = null
                 )
             )

@@ -121,12 +121,19 @@ object InsightsNotify {
     }
 
     /** 同一供应商每天最多提醒一次（key 带供应商 id，值存日期）。 */
-    internal fun notifyQuotaLow(context: Context, providerId: String, title: String, percent: Int) {
+    internal fun notifyQuotaLow(
+        context: Context,
+        providerId: String,
+        title: String,
+        percent: Int,
+        windowLabel: String? = null
+    ) {
         val p = prefs(context)
         val today = dayStamp()
         if (p.getString(KEY_QUOTA_LAST + providerId, null) == today) return
+        val scope = windowLabel?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
         if (!post(context, CHANNEL_QUOTA, quotaNotificationId(providerId),
-                "$title 额度不足", "剩余额度约 $percent%，请及时补充或切换套餐")) return
+                "$title$scope 额度不足", "剩余额度约 $percent%，请及时补充或切换套餐")) return
         p.edit().putString(KEY_QUOTA_LAST + providerId, today).apply()
     }
 
@@ -210,10 +217,14 @@ class QuotaAlertWorker(context: Context, params: WorkerParameters) : CoroutineWo
                     failedCount++
                     continue
                 }
-                val minRemaining = usage.groups.values.flatten()
-                    .minOfOrNull { it.percentRemaining } ?: continue
-                if (minRemaining <= threshold) {
-                    InsightsNotify.notifyQuotaLow(ctx, provider.id, provider.title, minRemaining)
+                // 一个平台可能同时有多条时间窗口（5 小时 / 每周 / 月度）：
+                // 预警按「最紧的那条」报，并带上窗口名，用户才知道该看哪一档。
+                val tightest = usage.groups.values.flatten()
+                    .minByOrNull { it.percentRemaining } ?: continue
+                if (tightest.percentRemaining <= threshold) {
+                    InsightsNotify.notifyQuotaLow(
+                        ctx, provider.id, provider.title, tightest.percentRemaining, tightest.label
+                    )
                 }
             }
             checkedCount to failedCount
