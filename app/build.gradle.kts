@@ -35,8 +35,8 @@ android {
         // 低版本会自动降级为无折射/无模糊的半透明玻璃，不会崩溃。
         minSdk = 26
         targetSdk = 34
-        versionCode = 85
-        versionName = "2.27.1"
+        versionCode = 86
+        versionName = "2.27.2"
         vectorDrawables { useSupportLibrary = true }
     }
 

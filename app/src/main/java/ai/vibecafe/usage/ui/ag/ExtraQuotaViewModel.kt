@@ -207,14 +207,23 @@ class ExtraQuotaViewModel(application: Application) : AndroidViewModel(applicati
                             } catch (e: ExtraQuotaApi.QuotaException) {
                                 // 取消 / 过期 / 已消费都是终止状态，不能当网络抖动继续空转
                                 throw e
+                            } catch (_: OpenDesignDevice.PollTransientException) {
+                                // 传输层抖动：本轮跳过，继续等用户在浏览器确认
                             } catch (_: Exception) {
-                                // 代理 / 网络抖动：本轮跳过，继续等用户在浏览器确认
+                                // 未知异常也保留旧行为，避免把一次成功授权卡死
                             }
                         }
                         val t = token ?: throw ExtraQuotaApi.QuotaException(0, "授权码已过期，请重新发起授权")
-                        withContext(Dispatchers.IO) {
-                            OpenDesignDevice.complete(dc)
-                            OpenDesignDevice.verify(t)
+                        // complete 是官方 CLI 的收尾动作，非 401 的失败不能让已经拿到的
+                        // controlKey 白丢：凭据先落盘，后续刷新额度会给出真实错误。
+                        // 401 仍然终止（那是授权真的无效）。
+                        try {
+                            withContext(Dispatchers.IO) {
+                                OpenDesignDevice.complete(dc)
+                                OpenDesignDevice.verify(t)
+                            }
+                        } catch (e: ExtraQuotaApi.QuotaException) {
+                            if (e.code == 401) throw e
                         }
                         listOf(OpenDesignDevice.encode(t))
                     }

@@ -178,6 +178,23 @@ class OpenDesignTest {
     }
 
     @Test
+    fun `small wallet balance is not drawn as an exhausted monthly bar`() {
+        // 真实 Go 账号：钱包只有 $1 赠额，5h/7d 窗口却有 94%/90%。
+        // 把 $1/$220 画成 0% 会让用户误以为额度耗尽。
+        val groups = OpenDesign.buildGroups(
+            OpenDesign.Snapshot(
+                workspaceId = "ws_1", workspaceMemberId = "m_1",
+                planId = "go", billingState = "active", balanceUsd = 1.0,
+                windows = listOf(
+                    OpenDesign.Window("5h", 47242.0, 50000.0, null),
+                    OpenDesign.Window("7d", 135537.0, 150000.0, null)
+                )
+            )
+        )
+        assertEquals(listOf("Coding Plan 窗口"), groups.keys.toList())
+    }
+
+    @Test
     fun `zero wallet does not draw a misleading zero percent monthly bar`() {
         val groups = OpenDesign.buildGroups(
             OpenDesign.Snapshot(
@@ -226,7 +243,7 @@ class OpenDesignTest {
     fun `model ids accept id, model and plain string shapes`() {
         assertEquals(
             listOf("a", "b"),
-            OpenDesign.parseModelIds("""{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}""")
+            OpenDesign.parseModelIds("""{"data":[{"name":"b"},{"name":"a"},{"name":"a"}]}""")
         )
         assertEquals(
             listOf("gpt-6-luna", "hy4"),
@@ -241,10 +258,36 @@ class OpenDesignTest {
 
     @Test
     fun `model catalog respects account restriction but empty means all`() {
-        val all = listOf("public_model_a", "public_model_b", "c")
-        assertEquals(listOf("public_model_a"), OpenDesign.filterModels(all, setOf("public_model_a")))
-        assertEquals(listOf("c"), OpenDesign.filterModels(all, setOf("c")))
+        val all = listOf(
+            OpenDesign.ModelEntry("public_model_a", "a"),
+            OpenDesign.ModelEntry("public_model_b", "b"),
+            OpenDesign.ModelEntry("c", "c")
+        )
+        assertEquals(
+            listOf("a"),
+            OpenDesign.filterModels(all, setOf("public_model_a")).map { it.name }
+        )
+        assertEquals(listOf("c"), OpenDesign.filterModels(all, setOf("c")).map { it.name })
         assertEquals(all, OpenDesign.filterModels(all, emptySet()))
+    }
+
+    @Test
+    fun `model entries use display name not internal catalog key`() {
+        val entries = OpenDesign.parseModelEntries(
+            """
+            {"object":"list","data":[
+              {"id":"public_model_claude_fable_5","name":"claude-fable-5"},
+              {"id":"public_model_claude_fable_5_1","name":"claude-fable-5.1"},
+              {"id":"public_model_deepseek_v4_1_flash","name":"deepseek-v4.1-flash"}
+            ]}
+            """.trimIndent()
+        )
+        assertEquals(
+            listOf("claude-fable-5", "claude-fable-5.1", "deepseek-v4.1-flash"),
+            entries.map { it.name }
+        )
+        // 内部 key 仍保留用于 modelRestriction 匹配
+        assertEquals("public_model_claude_fable_5", entries.first().key)
     }
 
     @Test
@@ -298,6 +341,17 @@ class OpenDesignTest {
         assertEquals("user_1", token.userId)
         assertEquals("me@example.com", token.userEmail)
 
+        // 服务端若以下划线形态下发 control_key，也要认
+        assertEquals(
+            "ctrl_2",
+            OpenDesignDevice.parseToken(obj("""{"status":"approved","control_key":"ctrl_2"}"""))!!.controlKey
+        )
+        // 确认后仅返回 runtimeKey：不能误报“未返回有效凭据”，要给出可诊断的原因
+        val onlyRuntime = runCatching {
+            OpenDesignDevice.parseToken(obj("""{"status":"approved","runtimeKey":"sk-amr-x"}"""))
+        }
+        assertNull(onlyRuntime.getOrNull())
+
         // 官方 CLI 的收尾端点只认 status=completed + completionReceipt
         assertNull(OpenDesignDevice.parseCompletionReceipt(obj("""{"status":"approved"}""")))
         assertEquals(
@@ -305,6 +359,32 @@ class OpenDesignTest {
             OpenDesignDevice.parseCompletionReceipt(
                 obj("""{"status":"completed","completionReceipt":"receipt_1"}""")
             )
+        )
+    }
+
+    @Test
+    fun `device poll 4xx is terminal but 5xx stays retryable`() {
+        // 服务端明确拒绝（设备码无效 / 已消费）时不能当网络抖动继续等；
+        // 5xx 才留给 ViewModel 重试。
+        assertTrue(OpenDesignDevice.isTerminalPollError(400))
+        assertTrue(OpenDesignDevice.isTerminalPollError(401))
+        assertTrue(OpenDesignDevice.isTerminalPollError(404))
+        assertTrue(OpenDesignDevice.isTerminalPollError(410))
+        assertFalse(OpenDesignDevice.isTerminalPollError(429))
+        assertFalse(OpenDesignDevice.isTerminalPollError(500))
+        assertFalse(OpenDesignDevice.isTerminalPollError(503))
+        // 传输层抖动是可重试异常，不能被 ViewModel 当终止错误
+        assertTrue(OpenDesignDevice.PollTransientException(java.io.IOException("timeout")).message == "timeout")
+    }
+
+    @Test
+    fun `invalid device secret surfaces a specific message`() {
+        val msg = OpenDesignDevice.terminalPollMessage(401, "invalid_device_secret")
+        assertTrue(msg.contains("失效"))
+        assertTrue(msg.contains("重新发起"))
+        assertTrue(
+            OpenDesignDevice.terminalPollMessage(404, "device_authorization_not_found")
+                .contains("不存在或已过期")
         )
     }
 

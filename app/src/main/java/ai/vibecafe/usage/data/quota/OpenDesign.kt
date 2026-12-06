@@ -91,6 +91,8 @@ object OpenDesign {
                 "无法从 API Key 识别工作空间：请确认 Key 有效且来自 go.open-design.ai 控制台（需额度读取权限）"
             )
 
+        // 身份兜底放在 summary 之后：/me 的 plan 字段实测是 free（余额账户），
+        // 真实订阅档位在 summary.membershipTier；先读 /me 会把 Go 显示成 Free。
         val snapshot = fetchSnapshot(key, workspaceId)
             ?: fetchSummaryFallback(key, workspaceId)
             ?: fetchIdentityFallback(key, workspaceId)
@@ -111,7 +113,7 @@ object OpenDesign {
         return Usage(
             account = accountOf(snapshot),
             groups = groups,
-            models = filterModels(fetchModels(key), snapshot.allowedModels),
+            models = filterModels(fetchModels(key), snapshot.allowedModels).map { it.name },
             modelsLabel = "OpenDesign 可用模型"
         )
     }
@@ -204,9 +206,14 @@ object OpenDesign {
             ?: jstr(billing, "plan")
             ?: jstr(obj, "planId")
             ?: jstr(obj, "plan")
+            // billing/summary 实测字段：membershipTier=go，没有 planId。
+            ?: jstr(obj, "membershipTier")
+            ?: jstr(obj, "tier")
         val billingState = jstr(billing, "billingState")
             ?: jstr(billing, "state")
             ?: jstr(obj, "billingState")
+            ?: jstr(obj, "subscriptionStatus")
+            ?: jstr(obj, "subscriptionEntitlementStatus")
         val balance = jnum(billing, "balanceUsd")
             ?: jnum(obj.optObject("wallet"), "balanceUsd")
             ?: jnum(obj, "balanceUsd")
@@ -388,23 +395,30 @@ object OpenDesign {
             }
         }
 
-        // 月度总额度：钱包余额 ÷ 套餐常规月额度。planId 认不出来就只留窗口组，
-        // 不用 0% 或 100% 冒充一个根本不知道上限的百分比。
+        // 月度总额度：钱包余额 ÷ 套餐常规月额度。
+        //
+        // 但钱包余额不是「本期已用 / 上限」：Go 账号实测钱包只有 $1 的赠额，
+        // 套餐额度本身不体现在钱包里。拿 $1/$220 画成 0% 会让用户以为额度耗尽，
+        // 实际 5h/7d 窗口还有 94%/90%。所以只在「钱包余额接近上限」时才画条，
+        // 其余情况只把余额作为一条不带百分比的说明（见下方 monthly 分组）。
         val cap = monthlyCap(snapshot.planId)
         val balance = snapshot.balanceUsd
-        // 钱包为 0 不代表没额度：Go 本来就只有 Coding Plan，官方说明「钱包显示 0，为什么还能用」
-        // 就是这个原因。此时只展示窗口，不画一条 0% 的月额度条误导用户。
         if (cap != null && balance != null && balance > 0) {
-            val remainingPct = ((balance / cap) * 100).roundToInt().coerceIn(0, 100)
-            groups["月度总额度"] = mutableListOf(
-                Bar(
-                    label = "钱包余额 / 常规月额度上限",
-                    percentRemaining = remainingPct,
-                    usedPercent = 100 - remainingPct,
-                    counts = "余额 $${money(balance)} / 上限 $${money(cap)}",
-                    reset = null
+            val ratio = balance / cap
+            if (ratio >= 0.2) {
+                // 余额接近上限：这多半是「充值时按整月额度充值」的账户，
+                // 比例才有参考意义。低于 20% 的余额只是赠额/零钱，不代表额度耗尽。
+                val remainingPct = (ratio * 100).roundToInt().coerceIn(0, 100)
+                groups["月度总额度"] = mutableListOf(
+                    Bar(
+                        label = "钱包余额 / 常规月额度上限",
+                        percentRemaining = remainingPct,
+                        usedPercent = 100 - remainingPct,
+                        counts = "余额 $${money(balance)} / 上限 $${money(cap)}",
+                        reset = null
+                    )
                 )
-            )
+            }
         }
         // 纯钱包账户（没有任何 Coding Plan 窗口）：
         // 余额本身就是可用额度，不能因为没有「上限」就不显示。
@@ -453,14 +467,20 @@ object OpenDesign {
         return listOfNotNull(tier, balance).joinToString(" · ").takeIf { it.isNotBlank() }
     }
 
+    /** 公开目录里的一项：id 是内部目录键，name 才是调用方使用的模型名。 */
+    internal data class ModelEntry(val key: String, val name: String)
+
     /** /models 是公开全目录；snapshot.modelRestriction 非空时只保留账号可用项。 */
-    internal fun filterModels(models: List<String>, allowed: Set<String>): List<String> {
+    internal fun filterModels(models: List<ModelEntry>, allowed: Set<String>): List<ModelEntry> {
         if (allowed.isEmpty()) return models
-        return models.filter { id -> id in allowed || id.removePrefix("public_model_") in allowed }
+        return models.filter { m ->
+            m.key in allowed || m.name in allowed ||
+                m.key.removePrefix("public_model_") in allowed
+        }
     }
 
     /** 可用模型：优先账号维度，失败退回公开目录；任何异常都不拖垮额度展示。 */
-    internal fun fetchModels(apiKey: String): List<String> {
+    internal fun fetchModels(apiKey: String): List<ModelEntry> {
         for (path in MODEL_PATHS) {
             val withAuth = path != "public/model-prices"
             val text = runCatching {
@@ -471,37 +491,57 @@ object OpenDesign {
                     ua = UA
                 )
             }.getOrNull() ?: continue
-            val ids = parseModelIds(text)
-            if (ids.isNotEmpty()) return ids
+            val entries = parseModelEntries(text)
+            if (entries.isNotEmpty()) return entries
         }
         return emptyList()
     }
 
-    /** 兼容 data[].id / models[].model / 顶层字符串数组三种常见形状。 */
-    internal fun parseModelIds(json: String): List<String> {
+    /**
+     * 兼容 data[].{id,name} / data[].model / models[].model / 顶层字符串数组。
+     *
+     * OpenDesign 的 `/models` 返回 `{"data":[{"id":"public_model_claude_fable_5",
+     * "name":"claude-fable-5"}]}`：id 是目录键，name 才是实际模型名。
+     * 之前直接取 id，界面就会显示一串 `public_model_*`。
+     */
+    internal fun parseModelEntries(json: String): List<ModelEntry> {
         val root = runCatching { gson.fromJson(json, JsonElement::class.java) }.getOrNull()
             ?: return emptyList()
-        val ids = mutableListOf<String>()
+        val entries = mutableListOf<ModelEntry>()
         if (root.isJsonArray) {
-            root.asJsonArray.forEach { el -> stringId(el)?.let(ids::add) }
+            root.asJsonArray.forEach { el -> modelEntry(el)?.let(entries::add) }
         } else if (root.isJsonObject) {
             val obj = root.asJsonObject
             val arrays = listOfNotNull(
                 obj.optArray("data"), obj.optArray("models"), obj.optArray("results")
             )
-            arrays.forEach { arr -> arr.forEach { el -> stringId(el)?.let(ids::add) } }
+            arrays.forEach { arr -> arr.forEach { el -> modelEntry(el)?.let(entries::add) } }
             // public/model-prices 的形状是 {"data":[{"model":"gpt-..."}]}
-            obj.optObject("data")?.let { data -> jstr(data, "model")?.let(ids::add) }
+            obj.optObject("data")?.let { data -> jstr(data, "model")?.let { ModelEntry(it, it) }?.let(entries::add) }
         }
-        return ids.map { it.trim() }.filter { it.isNotBlank() }.distinct().sorted()
+        return entries
+            .map { ModelEntry(it.key.trim(), it.name.trim()) }
+            .filter { it.name.isNotBlank() }
+            .distinctBy { it.name }
+            .sortedBy { it.name }
     }
 
-    private fun stringId(el: JsonElement?): String? = when {
+    /** 旧入口：只关心展示名的地方继续可用（返回 name，不再返回内部 id）。 */
+    internal fun parseModelIds(json: String): List<String> =
+        parseModelEntries(json).map { it.name }
+
+    private fun modelEntry(el: JsonElement?): ModelEntry? = when {
         el == null || el.isJsonNull -> null
-        el.isJsonPrimitive -> (el as com.google.gson.JsonPrimitive).asString.takeIf { it.isNotBlank() }
+        el.isJsonPrimitive -> {
+            val v = (el as com.google.gson.JsonPrimitive).asString.takeIf { it.isNotBlank() }
+            v?.let { ModelEntry(it, it) }
+        }
         el.isJsonObject -> {
             val o = el.asJsonObject
-            jstr(o, "id") ?: jstr(o, "model") ?: jstr(o, "name")
+            val id = jstr(o, "id")
+            val name = jstr(o, "name") ?: jstr(o, "model") ?: id
+            val key = id ?: name
+            if (name.isNullOrBlank() || key.isNullOrBlank()) null else ModelEntry(key, name)
         }
         else -> null
     }
